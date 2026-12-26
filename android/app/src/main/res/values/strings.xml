@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Lumune</string>
+    <string name="percent">%1$d%%</string>
+
+    <string name="on">On</string>
+    <string name="off">Off</string>
+    <string name="tap_off">Tap to turn off</string>
+    <string name="tap_on">Tap to turn on</string>
+    <string name="connecting">Connecting</string>
+    <string name="searching">Searching</string>
+    <string name="try_again">Try again</string>
+    <string name="find">Find bulbs</string>
+
+    <string name="welcome">Welcome</string>
+    <string name="tap_begin">Tap to begin</string>
+    <string name="looking">Looking for the bulb on your network</string>
+    <string name="which">Which one?</string>
+    <string name="connected">Connected</string>
+    <string name="not_now">Not now</string>
+    <string name="ready">If LAN Control is on in the Yeelight app, you\'re all set.</string>
+
+    <string name="no_wifi">Your phone isn\'t on Wi‑Fi.</string>
+    <string name="no_permission">Lumune needs the “Nearby devices” permission to reach the bulb at home.</string>
+    <string name="not_found">No bulb found. Does it have power, and is LAN Control on in the Yeelight app? Is it on the same network as your phone?</string>
+    <string name="no_color">The bulb that was found can\'t change color. A color bulb is needed.</string>
+    <string name="no_answer">Can\'t reach the bulb. Is it powered on?</string>
+
+    <string name="color">Color</string>
+    <string name="white">White</string>
+    <string name="flow">Flow</string>
+    <string name="bulb">Bulb</string>
+    <string name="vividness">Vividness</string>
+    <string name="brightness">Brightness</string>
+    <string name="warmth">Warmth</string>
+    <string-array name="hues">
+        <item>Red</item><item>Orange</item><item>Yellow</item><item>Green</item><item>Turquoise</item><item>Blue</item><item>Purple</item><item>Pink</item>
+    </string-array>
+    <string-array name="vivids">
+        <item>White</item><item>Pastel</item><item>Vivid</item><item>Most vivid</item>
+    </string-array>
+    <string-array name="warmths">
+        <item>Candlelight</item><item>Warm</item><item>Natural</item><item>Daylight</item><item>Cool</item>
+    </string-array>
+
+    <string name="speed">Speed</string>
+    <string-array name="speeds">
+        <item>Very slow</item><item>Slow</item><item>Flowing</item><item>Fast</item><item>Very fast</item>
+    </string-array>
+    <string-array name="palettes">
+        <item>Aurora</item><item>Sunset</item><item>Ocean</item><item>Embers</item>
+    </string-array>
+    <string name="new_flow">New flow</string>
+    <string name="keep">Save</string>
+    <string name="name_it">Give it a name</string>
+    <string name="done">Done</string>
+    <string name="rename">Rename or delete</string>
+    <string name="drop_flow">Delete this flow</string>
+    <string name="add_color">Add a color</string>
+    <string name="drop_color">Remove this color</string>
+    <string name="add_tile">Add to Quick Settings</string>
+
+    <string name="no_bulb">No bulb selected</string>
+    <string name="connected_now">Connected</string>
+    <string name="unreachable">Unreachable</string>
+    <string name="at_home">Bulbs at home</string>
+    <string name="cannot_color">can\'t change color</string>
+    <string name="search_again">Search again</string>
+    <string name="works_with">Works with color Yeelight bulbs and Yeelight-compatible Xiaomi bulbs. “LAN Control” must be on in the Yeelight app.</string>
+    <string name="kind_color">Color bulb</string>
+    <string name="kind_white">White bulb</string>
+    <string name="kind_strip">Light strip</string>
+    <string name="kind_bedside">Bedside lamp</string>
+    <string name="kind_ceiling">Ceiling light</string>
+</resources>

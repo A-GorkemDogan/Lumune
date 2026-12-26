@@ -25,7 +25,7 @@ def main():
         p.error("1 <= min <= max <= 100, 0 <= vivid <= 1 ve 0 <= speed <= 1 olmalı")
     sys.stdout.reconfigure(encoding="utf-8")
 
-    def show(rgb, bright):
+    def show(rgb, bright, _):
         r, g, b = (round(c * 255) for c in rgb)
         print(f"\r\x1b[48;2;{r};{g};{b}m      \x1b[0m  #{r:02X}{g:02X}{b:02X}  parlaklık %{bright:<3}", end="", flush=True)
 

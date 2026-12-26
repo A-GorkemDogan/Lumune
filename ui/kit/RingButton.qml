@@ -4,7 +4,7 @@ import QtQuick.Templates as T
 // Küçük bir halka içinde işaret ya da iki harf, istenirse yanında söz.
 T.AbstractButton {
     id: root
-    property string glyph: "pause"   // pause, play, power, link, cut, search, next, expand, shrink
+    property string glyph: "pause"   // pause, play, power, link, cut, keep, more, tick, search, next, expand, shrink
     property string letters          // doluysa işaretin yerine bu yazılır
     property string spoken: text     // yanında söz yoksa ekran okuyucunun söyleyeceği
     property bool soft: false        // sönük: üstüne gelinene kadar göze çarpmasın
@@ -79,6 +79,17 @@ T.AbstractButton {
                         break
                     case "cut":
                         c.moveTo(8, 12); c.lineTo(16, 12)
+                        break
+                    case "keep":
+                        c.lineJoin = "round"
+                        c.moveTo(9.2, 8); c.lineTo(14.8, 8); c.lineTo(14.8, 16); c.lineTo(12, 13.6); c.lineTo(9.2, 16); c.closePath()
+                        break
+                    case "more":
+                        for (const x of [8.4, 12, 15.6]) { c.moveTo(x, 12); c.lineTo(x + 0.01, 12) }
+                        c.lineWidth = 2
+                        break
+                    case "tick":
+                        c.moveTo(8.4, 12.4); c.lineTo(10.9, 14.9); c.lineTo(15.8, 9.6)
                         break
                     case "expand":
                         for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {

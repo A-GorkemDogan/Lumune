@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="percent">%%%1$d</string>
+
+    <string name="on">Açık</string>
+    <string name="off">Kapalı</string>
+    <string name="tap_off">Dokununca söner</string>
+    <string name="tap_on">Dokununca yanar</string>
+    <string name="connecting">Bağlanıyor</string>
+    <string name="searching">Aranıyor</string>
+    <string name="try_again">Yeniden dene</string>
+    <string name="find">Ampul ara</string>
+
+    <string name="welcome">Hoş geldin</string>
+    <string name="tap_begin">Başlamak için dokun</string>
+    <string name="looking">Ampul ev ağında aranıyor</string>
+    <string name="which">Hangisi?</string>
+    <string name="connected">Bağlandı</string>
+    <string name="not_now">Şimdi değil</string>
+    <string name="ready">Yeelight uygulamasında LAN Kontrolü açıksa hazırsın.</string>
+
+    <string name="no_wifi">Telefon Wi‑Fi ağına bağlı değil.</string>
+    <string name="no_permission">Evdeki ampule ulaşmak için “Yakındaki cihazlar” izni gerekiyor.</string>
+    <string name="not_found">Ampul bulunamadı. Elektriği ve Yeelight uygulamasında LAN Kontrolü açık mı? Telefonla aynı ağda mı?</string>
+    <string name="no_color">Bulunan ampul renk değiştiremiyor. Renkli bir ampul gerekiyor.</string>
+    <string name="no_answer">Ampule ulaşılamıyor. Elektriği açık mı?</string>
+
+    <string name="color">Renk</string>
+    <string name="white">Beyaz</string>
+    <string name="flow">Akış</string>
+    <string name="bulb">Ampul</string>
+    <string name="vividness">Canlılık</string>
+    <string name="brightness">Parlaklık</string>
+    <string name="warmth">Sıcaklık</string>
+    <string-array name="hues">
+        <item>Kırmızı</item><item>Turuncu</item><item>Sarı</item><item>Yeşil</item><item>Turkuaz</item><item>Mavi</item><item>Mor</item><item>Pembe</item>
+    </string-array>
+    <string-array name="vivids">
+        <item>Beyaz</item><item>Pastel</item><item>Canlı</item><item>En canlı</item>
+    </string-array>
+    <string-array name="warmths">
+        <item>Mum ışığı</item><item>Sıcak</item><item>Doğal</item><item>Gün ışığı</item><item>Soğuk</item>
+    </string-array>
+
+    <string name="speed">Hız</string>
+    <string-array name="speeds">
+        <item>Çok ağır</item><item>Ağır</item><item>Akıcı</item><item>Hızlı</item><item>Çok hızlı</item>
+    </string-array>
+    <string-array name="palettes">
+        <item>Kuzey ışığı</item><item>Gün batımı</item><item>Okyanus</item><item>Köz</item>
+    </string-array>
+    <string name="new_flow">Yeni akış</string>
+    <string name="keep">Sakla</string>
+    <string name="name_it">Bir ad ver</string>
+    <string name="done">Tamam</string>
+    <string name="rename">Adını değiştir ya da sil</string>
+    <string name="drop_flow">Bu akışı sil</string>
+    <string name="add_color">Renk ekle</string>
+    <string name="drop_color">Rengi çıkar</string>
+    <string name="add_tile">Hızlı ayarlara ekle</string>
+
+    <string name="no_bulb">Ampul seçilmedi</string>
+    <string name="connected_now">Bağlı</string>
+    <string name="unreachable">Ulaşılamıyor</string>
+    <string name="at_home">Evdeki ampuller</string>
+    <string name="cannot_color">renk değiştiremiyor</string>
+    <string name="search_again">Yeniden ara</string>
+    <string name="works_with">Renkli Yeelight ve Yeelight uyumlu Xiaomi ampulleriyle çalışır. Yeelight uygulamasında “LAN Kontrolü” açık olmalı.</string>
+    <string name="kind_color">Renkli ampul</string>
+    <string name="kind_white">Beyaz ampul</string>
+    <string name="kind_strip">Işık şeridi</string>
+    <string name="kind_bedside">Gece lambası</string>
+    <string name="kind_ceiling">Tavan lambası</string>
+</resources>

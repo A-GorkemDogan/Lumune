@@ -17,11 +17,12 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+import flow
 import lang
 import moon
 import settings
-from bulb import Link, find_bulbs, mac_of
-from engine import NO_LAMP, Engine, Look, Source
+from bulb import Link, find_bulbs, look_of, mac_of
+from engine import NO_LAMP, Engine, Look, Source, Taken, to_255
 from lang import tr
 from screens import choose, displays
 
@@ -31,6 +32,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 MOON = "#C4D0E6"  # ışık kapalıyken ay ışığı
 PRESETS = (Look(0.60, 0.20, 3, 55), Look(), Look(1.0, 0.85, 5, 100))
 RUNNING = ("searching", "connecting", "on", "lost")
+MOST_SETS, SET_NAME = 12, 24  # kullanıcı kaç akış saklar, adı kaç harf olur
 
 
 def soften(rgb, gain=2.5):
@@ -68,6 +70,11 @@ def white_tone(cool):
     i = min(int(at), len(WHITES) - 2)
     a, b = (QColor(c).getRgbF()[:3] for c in WHITES[i:i + 2])
     return QColor.fromRgbF(*(x + (y - x) * (at - i) for x, y in zip(a, b)))
+
+
+def tone_of(hue, sat):
+    """Seçilen rengin arayüzdeki hâli."""
+    return QColor.fromRgbF(*soften((c ** 2.2 for c in colorsys.hsv_to_rgb(hue, sat, 1.0)), 1.0))
 
 
 def install_id():
@@ -125,12 +132,47 @@ def look_property(name, kind, notify):
     return Property(kind, lambda self: getattr(self.look, name), write, notify=notify)
 
 
+def read_colors(text):
+    """ "ton,canlılık;..." -> renkler; bozuksa None"""
+    try:
+        colors = tuple(tuple(min(max(float(x), 0.0), 1.0) for x in pair.split(",")) for pair in text.split(";"))
+    except (AttributeError, ValueError):
+        return None
+    return colors if flow.FEWEST <= len(colors) <= flow.MOST and all(len(c) == 2 and c == c for c in colors) else None
+
+
+def write_colors(colors):
+    return ";".join(f"{hue:.4f},{sat:.4f}" for hue, sat in colors)
+
+
+def same_colors(colors):
+    """Karşılaştırmak için: lambada aynı görünenler aynıdır."""
+    return [flow.lamp_rgb(*c) for c in colors]
+
+
+def clean_name(text):
+    return " ".join("".join(c if c.isprintable() else " " for c in str(text)).split())[:SET_NAME].strip()
+
+
+def read_sets(saved):
+    """Ayarda saklanan takımlar -> [(ad, renkler, hız)]; bozuk olan atlanır."""
+    sets = {}
+    for one in saved[:MOST_SETS]:
+        if isinstance(one, dict) and isinstance(one.get("name"), str) and isinstance(one.get("pace"), (int, float)):
+            name, colors, pace = clean_name(one["name"]), read_colors(one.get("colors")), min(max(float(one["pace"]), flow.FASTEST), flow.SLOWEST)
+            if name and colors:
+                sets.setdefault(name, (name, colors, pace))
+    return list(sets.values())
+
+
 def own_property(name, kind, notify):
     """Kullanıcının kendi rengi: ayarda saklanır, motora hemen geçer."""
     def write(self, value):
         value = kind(value)
         if value != self.saved[name]:
             self.saved[name] = value
+            if name == "white":
+                self.saved["flow"] = False
             if name != "bright":
                 self._adopted = None  # lamba sonra eski rengine başka yerden döndürülürse yine fark edilsin
             self._own_edited()
@@ -156,7 +198,8 @@ class Bridge(QObject):
     hideRequested = Signal()
     quitRequested = Signal()
     _fromEngineState = Signal(str, str)
-    _fromEngineColor = Signal(float, float, float, int)
+    _fromEngineColor = Signal(float, float, float, int, float)
+    _fromEngineTaken = Signal(dict, bool)
     _fromLink = Signal(str, int)
     _fromLamp = Signal(dict, float, bool)
     _fromSearch = Signal(list, bool)
@@ -167,19 +210,22 @@ class Bridge(QObject):
         self.saved = settings.load()
         lang.use(self.saved["lang"])
         self.look = Look(*(self.saved[k] for k in ("vivid", "speed", "low", "high")))
-        self.source = Source(manual=self.saved["manual"], bright=self.saved["bright"], color=self._own_color(), kelvin=self._own_kelvin())
+        self.source = Source(manual=self.saved["manual"], bright=self.saved["bright"], color=self._own_color(), kelvin=self._own_kelvin(),
+                             seen=self.saved["seen"], flow=self._flow())
         self._find_screens, self._displays = find_screens, find_screens()
         self._state, self._message = "off", ""
-        self._light, self._level = QColor(MOON), 0
+        self._light, self._level, self._place = QColor(MOON), 0, -1.0
+        self.sets = read_sets(self.saved["sets"])
         self._ticks = 0
         self._motion = animations_enabled()
         self._fromEngineState.connect(self._on_state)
         self._fromEngineColor.connect(self._on_color)
+        self._fromEngineTaken.connect(self._on_taken)
         self.engine = make_engine(self.look, self.saved["ip"], self._screen_id(),
                                   on_state=self._fromEngineState.emit, on_color=self._engine_color,
-                                  source=self.source, mac=self.saved["mac"])
+                                  source=self.source, mac=self.saved["mac"], on_taken=self._fromEngineTaken.emit)
         self._link_state, self._ping, self._lamp_on = "none", 0, None
-        self._ordered_at, self._adopted, self._lamps, self._searching = 0.0, None, [], False
+        self._ordered_at, self._rested_at, self._adopted, self._lamps, self._searching = 0.0, 0.0, None, [], False
         self._looked, self._next_ip = False, ""
         self._install, greeted = install_id(), self.saved["welcomed"]
         self._step, self._step_note = "" if greeted and self._install in ("", greeted) else "hello", ""
@@ -194,16 +240,17 @@ class Bridge(QObject):
         self._moon_clock.start()
 
     # --- motordan gelenler ---
-    def _engine_color(self, rgb, bright):  # motorun iş parçacığında çalışır
+    def _engine_color(self, rgb, bright, place):  # motorun iş parçacığında çalışır
         self._ticks += 1
         if self._ticks % 2 == 0:  # arayüze saniyede 10 kez yeter
-            self._fromEngineColor.emit(*rgb, bright)
+            self._fromEngineColor.emit(*rgb, bright, place)
 
     def _on_state(self, state, message):
         self._state, self._message = state, message
         self.moonChanged.emit()  # bilgisayar uykudan uyanmış olabilir
         if state == "on":
             self._ordered_at, self._adopted = time.monotonic(), None  # başlarken lamba yakılır
+            self._see("")  # artık lambayı biz yönetiyoruz
             self._set_lamp_on(True)
             if self.engine.ip != self.link.ip or not self.link.wanted:
                 self._open_link(self.engine.ip)
@@ -211,6 +258,8 @@ class Bridge(QObject):
             self.source.dark = False
         self._pace()
         if state in ("off", "error"):
+            self._rested_at = time.monotonic()
+            self._see("" if self._next_ip else look_of(self.engine.left or {}))
             self.held = False  # yeniden başlatınca ekranı izlesin
             self._light, self._level = QColor(MOON), 0
             self.lightChanged.emit()
@@ -220,9 +269,10 @@ class Bridge(QObject):
             self.engine.ip, self._next_ip = self._next_ip, ""
             self.engine.start()
 
-    def _on_color(self, r, g, b, bright):
+    def _on_color(self, r, g, b, bright, place):
         if self._state == "on" and not self.source.dark:
-            white = self.source.manual and self.saved["white"]
+            white = self.source.manual and self.kind == 1
+            self._place = place
             self._light, self._level = white_tone(self.saved["cool"]) if white else QColor.fromRgbF(*soften((r, g, b), 1.0 if self.source.manual else 2.5)), bright
             self.lightChanged.emit()
 
@@ -277,6 +327,131 @@ class Bridge(QObject):
     cool = own_property("cool", float, ownChanged)  # beyazın tonu: 0 mum, 1 soğuk
     whites = Property(list, lambda self: list(WHITES), constant=True)
 
+    def _set_kind(self, kind):
+        if kind != self.kind:
+            self.saved["white"], self.saved["flow"], self._adopted = kind == 1, kind == 2, None
+            self._own_edited()
+
+    kind = Property(int, lambda self: 2 if self.saved["flow"] else 1 if self.saved["white"] else 0, _set_kind, notify=ownChanged)  # renk, beyaz, akış
+
+    # --- akış ---
+    def _colors(self):
+        return read_colors(self.saved["colors"]) or flow.PALETTES[0]
+
+    def _flow(self, focus=None):
+        return flow.Flow(self._colors(), self.saved["pace"], self.saved["bright"], focus) if self.saved["flow"] else None
+
+    def _set_colors(self, colors, focus):
+        self.saved["colors"] = write_colors(colors)
+        self._adopted = None
+        self._own_edited(float(focus))
+
+    # Takımlar: önce hazır olanlar, ardından kullanıcının adıyla kaydettikleri. Kendi takımının hızı da saklanır.
+    @Slot(int)
+    def choosePalette(self, index):
+        if index == self.palette:
+            return
+        own = self.sets[index - len(flow.PALETTES)] if index >= len(flow.PALETTES) else None
+        self.saved["set"] = own[0] if own else ""
+        if own:
+            self.saved["pace"] = own[2]
+        self._set_colors(own[1] if own else flow.PALETTES[index], 0)
+
+    @Property(int, notify=ownChanged)
+    def palette(self):
+        """Şu an hangi takım dizili; hiçbiri değilse -1."""
+        mine, pace = same_colors(self._colors()), self.saved["pace"]
+        own = [name for name, colors, speed in self.sets if same_colors(colors) == mine and abs(speed - pace) <= max(0.06, 0.02 * pace)]
+        if own:
+            name = self.saved["set"] if self.saved["set"] in own else own[0]
+            return len(flow.PALETTES) + [name for name, *_ in self.sets].index(name)
+        return next((i for i, colors in enumerate(flow.PALETTES) if same_colors(colors) == mine), -1)
+
+    ownSets = Property(list, lambda self: [name for name, *_ in self.sets], notify=ownChanged)
+    setTones = Property(list, lambda self: [[tone_of(*c) for c in colors] for colors in (*flow.PALETTES, *(s[1] for s in self.sets))], notify=ownChanged)
+
+    @Property(str, notify=ownChanged)
+    def setName(self):
+        """Dizili renklerin geldiği kendi takımı: üstünde oynandıysa aynı adla yenilenebilsin."""
+        return self.saved["set"] if self.saved["set"] in self.ownSets else ""
+
+    @Slot(str, result=bool)
+    def saveSet(self, name):
+        """Kendi takımı seçiliyse adını değiştirir, değilse dizili renkleri bu adla saklar. Başka bir takımın üstüne yazmaz."""
+        name = clean_name(name)
+        at = self.palette - len(flow.PALETTES)
+        rename = at >= 0
+        names = self.ownSets
+        if not rename and name == self.setName and name:
+            at = names.index(name)
+        if not name or at < 0 and len(names) >= MOST_SETS:
+            return False
+        plain, i = name, 2
+        while name in names and names.index(name) != at:
+            name, i = f"{plain[:SET_NAME - 3].strip()} {i}", i + 1  # sınırı aşmasın: okunurken kısalıp aynılaşırdı
+        entry = (name, *self.sets[at][1:]) if rename else (name, self._colors(), self.saved["pace"])
+        self.sets = [entry if i == at else other for i, other in enumerate(self.sets)] + [entry] * (at < 0)
+        self._sets_edited(name)
+        return True
+
+    @Slot()
+    def dropSet(self):
+        """Seçili kendi takımını siler; renkler dizili kalır."""
+        at = self.palette - len(flow.PALETTES)
+        if at >= 0:
+            self.sets = self.sets[:at] + self.sets[at + 1:]
+            self._sets_edited("")
+
+    def _sets_edited(self, name):
+        self.saved["set"] = name
+        self.saved["sets"] = [{"name": n, "colors": write_colors(colors), "pace": round(pace, 3)} for n, colors, pace in self.sets]
+        self.ownChanged.emit()
+        self._save_soon.start()
+
+    @Slot(int, float, float)
+    def tuneColor(self, index, hue, sat):
+        colors = list(self._colors())
+        colors[index] = hue, sat
+        self._set_colors(colors, index)
+
+    @Slot(result=int)
+    def addColor(self):
+        """Sona bir renk ekler: sonuncu ile ilkin arasındaki tonda, ikisi aynıysa biraz ötesinde."""
+        colors = self._colors()
+        if len(colors) < flow.MOST:
+            hue, sat = flow.between(colors[-1], colors[0], 0.5)
+            near = abs((colors[-1][0] - colors[0][0] + 0.5) % 1 - 0.5) < 0.06
+            self._set_colors((*colors, ((hue + 0.12 * near) % 1, max(sat, 0.5))), len(colors))
+        return len(self._colors()) - 1
+
+    @Slot(int)
+    def dropColor(self, index):
+        colors = self._colors()
+        if len(colors) > flow.FEWEST:
+            self._set_colors(colors[:index] + colors[index + 1:], index % (len(colors) - 1))
+
+    def _set_flow_speed(self, speed):
+        pace = flow.SLOWEST ** (1 - min(max(speed, 0.0), 1.0))
+        if abs(pace - self.saved["pace"]) > 0.001:
+            self.saved["pace"], self._adopted = pace, None
+            self._own_edited()
+
+    @Property(list, notify=ownChanged)
+    def flowColors(self):
+        return [{"hue": hue, "sat": sat, "tone": tone_of(hue, sat)} for hue, sat in self._colors()]
+
+    @Property(list, notify=ownChanged)
+    def flowLine(self):
+        """Renklerin dizildiği çizgi: ilk rengin yarım adım gerisinden sonuncunun yarım adım ötesine, renk başına dört ton.
+        Işık kısılarak geçiyorsa çizgi de iki rengin ortasında söner."""
+        colors, tones = self._colors(), []
+        for a, b, dip in zip(colors, colors[1:] + colors[:1], flow.Flow(colors, self.saved["pace"], self.saved["bright"]).dips):
+            tones += [tone_of(*a), tone_of(*a), "#33353F", tone_of(*b)] if dip else [tone_of(*flow.between(a, b, k / 4)) for k in range(4)]
+        return tones[-2:] + tones[:-1]
+
+    flowSpeed = Property(float, lambda self: 1 - math.log(self.saved["pace"]) / math.log(flow.SLOWEST), _set_flow_speed, notify=ownChanged)
+    flowPlace = Property(float, lambda self: self._place, notify=lightChanged)  # ışık şu an renklerin neresinde; akmıyorsa -1
+
     def _own_kelvin(self):
         return kelvin_of(self.saved["cool"]) if self.saved["white"] else 0
 
@@ -284,7 +459,8 @@ class Bridge(QObject):
         rgb = white_rgb(self._own_kelvin()) if self.saved["white"] else colorsys.hsv_to_rgb(self.saved["hue"], self.saved["sat"], 1.0)
         return tuple(c ** 2.2 for c in rgb)
 
-    def _own_edited(self):
+    def _own_edited(self, focus=None):
+        self.source.flow = self._flow(focus)
         self.source.color, self.source.bright, self.source.kelvin = self._own_color(), self.saved["bright"], self._own_kelvin()
         self.ownChanged.emit()
         self._save_soon.start()
@@ -308,7 +484,7 @@ class Bridge(QObject):
 
     def _pace(self):
         """Ampulün dakikada 60 komut sınırı var: yalnızca gerektiği kadar sık sor."""
-        self.link.interval = 10 if self._state != "on" else 1.25 if self.source.manual else 3
+        self.link.interval = 10 if self._state != "on" else 5 if self.source.manual else 3
 
     def _on_link(self, state, ping):
         self._link_state, self._ping = state, ping
@@ -339,38 +515,85 @@ class Bridge(QObject):
     def _on_lamp(self, props, asked, restarted):
         if props.get("power") not in ("on", "off") or asked < self._ordered_at + 1.0 and "done" not in props:
             return  # verdiğimiz emirden önceki hâl
-        self._set_lamp_on(props["power"] == "on")
-        bulb = self.engine.bulb
+        on, bulb = props["power"] == "on", self.engine.bulb
+        if on and self.source.dark and self.source.manual and "done" not in props:
+            self._adopt(props, asked)  # lambayı başkası yaktı: onun ışığı kalsın
+        self._set_lamp_on(on)
+        if self._state in ("off", "error"):
+            return self._watch(props, asked, restarted)
         if self._state != "on" or self.source.dark or bulb is None:
             return
         if restarted and props.get("music_on") == "0":  # elektriği kesilip gelmiş
             bulb.dropped = True
             return
-        if self.source.manual and (bulb.last_rgb or bulb.last_ct) and asked > bulb.sent_at + 0.5:
-            self._adopt(props, bulb)
+        if self.source.manual and (bulb.last_rgb or bulb.last_ct or bulb.last_flow) and asked > bulb.sent_at + 0.5:
+            if look_of(props) not in (self._adopted, f"1:{bulb.last_rgb}:{bulb.last_bright}", f"2:{bulb.last_ct}:{bulb.last_bright}",
+                                      f"f:{bulb.last_flow}"):
+                self._adopt(props, asked)
 
-    def _adopt(self, props, bulb):
-        """Lamba başka bir uygulamadan değiştirildiyse arayüz ona uyar."""
+    def _adopt(self, props, heard=None):
+        """Lamba başka bir uygulamadan (telefondaki Lumune, Yeelight) değiştirildi: kendi rengimiz de o olur."""
+        if props.get("flowing") == "1":
+            return self._adopt_flow(props, time.monotonic() if heard is None else heard)
         try:
-            bright, look = int(props["bright"]), tuple(props.get(k) for k in ("color_mode", "rgb", "ct", "hue", "sat"))
-            mode = look[0]
-            ours = look == self._adopted or mode == "1" and int(props["rgb"]) == bulb.last_rgb or mode == "2" and int(props["ct"]) == bulb.last_ct
-            if ours and bright == bulb.last_bright:
-                return
-            if not ours:
-                self.saved["white"] = mode == "2"
-                if mode == "2":
+            bright, mode, own = min(max(int(props["bright"]), 1), 100), props["color_mode"], to_255(self._own_color())
+            if mode == "2":
+                if self._own_kelvin() != int(props["ct"]):
                     self.saved["cool"] = cool_of(int(props["ct"]))
-                else:
-                    self.saved["hue"], self.saved["sat"] = lamp_color(props)
+            elif self.saved["white"] or mode == "3" or int(props["rgb"]) != own[0] << 16 | own[1] << 8 | own[2]:
+                self.saved["hue"], self.saved["sat"] = lamp_color(props)
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             return
-        self._adopted = look
-        self.saved["bright"] = min(max(bright, 1), 100)
-        self.source.color, self.source.bright, self.source.kelvin = taken = self._own_color(), self.saved["bright"], self._own_kelvin()
-        self.source.taken = taken
+        self.saved["white"], self.saved["bright"], self._adopted = mode == "2", bright, look_of(props)
+        self.saved["flow"], self.source.flow = False, None
+        self.source.color, self.source.bright, self.source.kelvin = taken = self._own_color(), bright, self._own_kelvin()
+        if self.engine.bulb is not None:
+            self.source.taken = taken
         self.ownChanged.emit()
         self._save_soon.start()
+
+    def _adopt_flow(self, props, heard):
+        self._adopted = look_of(props)
+        read = flow.decode(props.get("flow_params"), lambda kelvin: flow.lamp_rgb(*colorsys.rgb_to_hsv(*white_rgb(kelvin))[:2]))
+        if read is None:
+            return
+        wish, steps = read
+        if same_colors(wish.colors) != same_colors(self._colors()):  # yuvarlama seçimi oynatmasın
+            self.saved["colors"], self.saved["set"] = write_colors(wish.colors), ""
+        if abs(wish.pace - self.saved["pace"]) > 0.02 * wish.pace:
+            self.saved["pace"] = wish.pace
+        self.saved["bright"], self.saved["flow"], self.saved["white"] = wish.bright, True, False
+        wish = self._flow()
+        if self.engine.bulb is not None:
+            self.source.taken = Taken(wish, steps, props["flow_params"], heard)
+        self.source.flow = wish
+        self.ownChanged.emit()
+        self._save_soon.start()
+
+    def _on_taken(self, props, over):
+        """Lambayı biz sürerken (over) ya da Lumune kapalıyken başka bir uygulama ona kendi ışığını vermiş."""
+        if self._state not in RUNNING:
+            return
+        if over:
+            self.source.hold, self.source.taken = False, None
+            self.source.manual = self.saved["manual"] = True
+        self._adopt(props)
+        if over:
+            self._pace()
+            self.sourceChanged.emit()
+
+    def _watch(self, props, asked, restarted):
+        """Lumune sürmezken lamba başka yerden değiştirilirse kendi rengimiz de o olur: son ayar iki tarafta da aynı kalır."""
+        look = look_of(props)
+        if look and asked > self._rested_at + 1.0 and look != self.saved["seen"]:
+            if self.saved["seen"] and not restarted:  # elektriği kesilip gelmişse kendi varsayılan ışığıdır
+                self._adopt(props)
+            self._see(look)
+
+    def _see(self, look):
+        if look != self.saved["seen"]:
+            self.saved["seen"] = self.source.seen = look
+            self._save_soon.start()
 
     def _search(self, quiet=False):
         if not self._searching:
@@ -400,6 +623,8 @@ class Bridge(QObject):
             self._step_on_found(found)
 
     def _use(self, lamp):
+        if lamp.mac != self.saved["mac"]:
+            self._see("")
         self.saved.update(ip=lamp.ip, mac=lamp.mac, name=lamp.title)
         self.engine.mac = lamp.mac
         if self._state in RUNNING and self.engine.ip != lamp.ip:
@@ -618,6 +843,13 @@ class Bridge(QObject):
         """Çalışırken pencere tepsiye iner; kapalıyken uygulama kapanır."""
         (self.hideRequested if self._state in RUNNING else self.quitRequested).emit()
 
+    def leave(self, wait):
+        """Uygulama kapanırken: ampul eski ışığına dönsün, nasıl bıraktığımız da unutulmasın."""
+        if self.engine.alive:
+            self.engine.stop(wait)
+            self._see(look_of(self.engine.left or {}))
+            self.save()
+
     @Slot()
     def save(self):
         look = self.look
@@ -817,12 +1049,12 @@ def main():
         window.hide()
         tray.icon.hide()
         bridge.save()
-        bridge.engine.stop(wait=12)  # ampul eski ışığına dönsün
+        bridge.leave(12)
         bridge.link.shut()
         app.quit()
 
     bridge.quitRequested.connect(finish)
-    app.commitDataRequest.connect(lambda _: bridge.engine.stop(wait=4))  # Windows kapanırken
+    app.commitDataRequest.connect(lambda _: bridge.leave(4))  # Windows kapanırken
 
     bridge.begin()
     if "--tray" in sys.argv:

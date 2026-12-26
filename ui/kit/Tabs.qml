@@ -8,6 +8,7 @@ Item {
     property var phases: []      // istenirse her sözün başına ay evresi
     property int current: -1
     property int size: 18
+    property int gap: 26
     property int topPadding: 0
     signal picked(int index)
 
@@ -18,7 +19,7 @@ Item {
     Row {
         id: row
         y: root.topPadding
-        spacing: 26
+        spacing: root.gap
         Repeater {
             id: rep
             model: root.options.length   // yazılar değişince (dil) sekmeler yeniden yaratılmaz, çizgi yerinde kalır

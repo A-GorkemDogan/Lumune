@@ -1,2 +1,5 @@
 * text=auto
 *.qsb binary
+gradlew text eol=lf
+*.bat eol=crlf
+*.jar binary

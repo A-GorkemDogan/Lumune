@@ -1,7 +1,9 @@
 """Gerçek ampule ve kullanıcının ayarlarına dokunmayan testler: python -m unittest discover tests"""
 import colorsys
+import gc
 import json
 import os
+import random
 import re
 import socket
 import subprocess
@@ -21,9 +23,14 @@ from bulb import Bulb, Lamp, Link, at_home, describe  # noqa: E402
 from colors import ColorPicker, Smoother  # noqa: E402
 import moon  # noqa: E402
 import settings  # noqa: E402
+import flow  # noqa: E402
 from engine import Engine, Look, Source, run  # noqa: E402
 import screens  # noqa: E402
 from screens import Display  # noqa: E402
+
+# Testler çok sayıda köprü (Bridge) açar. Çöp toplayıcı eskilerini ağ iş parçacıklarından birinde yok ederse Qt çöker;
+# uygulamada tek köprü vardır ve kapanana dek yaşar.
+gc.disable()
 
 
 def frame(*parts):
@@ -41,15 +48,22 @@ def hue(rgb):
 
 
 class FakeBulb(threading.Thread):
-    """Gerçek ampul gibi JSON konuşan ve Music Mode'da geri bağlanan sunucu."""
+    """Gerçek ampul gibi JSON konuşan ve Music Mode'da geri bağlanan sunucu.
+
+    Gerçeğinde ölçüldüğü gibi: değişeni bütün bağlantılara bildirir, Music Mode'da susar, o bitince birikeni birden söyler.
+    """
+    delay = 0.0  # Music Mode'a geçmesi ne kadar sürsün
 
     def __init__(self, ip="127.0.0.1", port=0, off_ends_music=False, **state):
         super().__init__(daemon=True)
         self.ip, self.off_ends_music, self.controls = ip, off_ends_music, []
         self.state = {"power": "on", "bright": "29", "color_mode": "2", "ct": "6500",
-                      "rgb": "255", "hue": "240", "sat": "100", "music_on": "0", "name": ""} | state
+                      "rgb": "255", "hue": "240", "sat": "100", "music_on": "0", "name": "",
+                      "flowing": "0", "flow_params": "0,1,3000,1,255,50"} | state  # eski akışın dizisi durunca da kalır
         self.before = dict(self.state)
-        self.streamed, self.music = [], []
+        self.told = {k: v for k, v in self.state.items() if k != "name"}
+        self.streamed, self.sent, self.music, self.lock = [], [], [], threading.RLock()
+        self.joined = 0
         self.server = socket.create_server((ip, port))
         self.port = self.server.getsockname()[1]
         self.start()
@@ -66,19 +80,49 @@ class FakeBulb(threading.Thread):
                 m = json.loads(line)
                 if streaming:
                     self.streamed.append((m["method"], m["params"]))
+                elif m["method"] != "get_prop":
+                    self.sent.append((time.monotonic(), m["method"], m["params"]))
                 result = self.apply(m["method"], m["params"])
                 if not streaming:
-                    conn.sendall(b'{"method":"props","params":{"power":"on"}}\r\n')
                     conn.sendall((json.dumps({"id": m["id"], "result": result}) + "\r\n").encode())
-        except OSError:
+        except (OSError, ValueError):
             pass
+        if streaming:
+            with self.lock:
+                if conn in self.music:
+                    self.end_music()
+                    self.tell()
 
     def apply(self, method, p):
+        if self.delay and method == "set_music" and p[0] == 1:
+            delay, self.delay = self.delay, 0
+            threading.Timer(delay, self.apply, (method, p)).start()
+            return ["ok"]
+        with self.lock:
+            result = self.obey(method, p)
+            self.tell()
+        return result
+
+    def tell(self):
+        if self.state["music_on"] == "1" == self.told["music_on"]:
+            return
+        new = {k: v if k in ("power", "color_mode", "flow_params") else int(v) for k, v in self.state.items() if self.told.get(k, v) != v}
+        self.told.update((k, self.state[k]) for k in new)
+        if new:
+            for conn in list(self.controls):
+                try:
+                    conn.sendall((json.dumps({"method": "props", "params": new}) + "\r\n").encode())
+                except OSError:
+                    self.controls.remove(conn)
+
+    def obey(self, method, p):
         s = self.state
         if method == "get_prop":
             return [s.get(k, "") for k in p]
-        if s["power"] == "off" and method not in ("set_power", "set_music"):
+        if s["power"] == "off" and method not in ("set_power", "set_music", "set_scene"):
             return {"code": -1, "message": "client quota or state error"}
+        if method in ("set_rgb", "set_ct_abx", "set_hsv", "set_bright", "stop_cf"):  # elle verilen her ışık akışı durdurur
+            s["flowing"] = "0"
         if method == "set_rgb":
             s.update(rgb=str(p[0]), color_mode="1")
         elif method == "set_ct_abx":
@@ -91,11 +135,22 @@ class FakeBulb(threading.Thread):
             s["power"] = p[0]
             if p[0] == "off" and self.off_ends_music:
                 self.end_music()
+        elif method == "start_cf" or method == "set_scene" and p[0] == "cf":
+            count, action, steps = p[-3:]
+            assert (len(steps.split(",")) % 4, count) == (0, 0), steps
+            s.update(power="on", flowing="1", flow_params=f"{count},{action},{steps}"[:255])
+        elif method == "set_scene":
+            s.update(power="on", color_mode="1" if p[0] == "color" else "2", bright=str(p[2]),
+                     **{"rgb" if p[0] == "color" else "ct": str(p[1])})
+        elif method == "set_music" and p[0] == 0:
+            self.end_music()
         elif method == "set_music" and p[0] == 1:
+            s["flowing"] = "0"
             conn = socket.create_connection((p[1], p[2]), 2, source_address=(self.ip, 0))
             conn.settimeout(None)
             s["music_on"] = "1"
             self.music.append(conn)
+            self.joined += 1
             threading.Thread(target=self.serve, args=(conn, True), daemon=True).start()
         return ["ok"]
 
@@ -107,11 +162,13 @@ class FakeBulb(threading.Thread):
             except OSError:
                 pass
             conn.close()
+        self.music.clear()
 
     def power_cut(self):
         """Duvardaki anahtar kapatılıp açıldı: bağlantılar kopar, lamba kendi varsayılan rengiyle yanar."""
         self.end_music()
         self.state.update(power="on", color_mode="2", ct="4000", bright="100")
+        self.told.update(self.state)
         for conn in self.controls:
             try:
                 conn.shutdown(socket.SHUT_RDWR)
@@ -180,6 +237,88 @@ class Colors(unittest.TestCase):
         self.assertLess(progress(0.05), 0.2)
 
 
+class Flows(unittest.TestCase):
+    """Akışın lambaya giden dizisi; telefondaki Lumune aynı kurallarla yazar ve okur."""
+
+    def test_every_flow_reads_back_the_same(self):
+        pick = random.Random(1)
+        for _ in range(1500):
+            n = pick.randint(flow.FEWEST, flow.MOST)
+            wish = flow.Flow(tuple((pick.random(), pick.random()) for _ in range(n)), 300 ** pick.random(), pick.randint(1, 100))
+            steps = wish.steps(pick.random() * n, pick.random() < 0.5)
+            sent = flow.encode(steps)
+            self.assertLessEqual(len(sent), flow.LONGEST)
+            got, read = flow.decode(sent[:flow.ROOM])  # lamba gerisini geri okutmaz
+            self.assertEqual([flow.lamp_rgb(*c) for c in got.colors], [flow.lamp_rgb(*c) for c in wish.colors], sent)
+            self.assertEqual((got.bright, read), (wish.bright, steps))
+            self.assertAlmostEqual(got.pace, wish.pace, delta=0.026)
+
+    def test_same_words_as_the_phone(self):
+        """core/Flow.kt ile harfi harfine aynı."""
+        north = flow.Flow(flow.PALETTES[0], 8.0, 60)
+        self.assertEqual(flow.encode(north.steps()), NORTH)
+        self.assertEqual(flow.encode(north.steps(1.4, True)), NORTH_QUICK)
+        self.assertEqual(flow.encode(flow.Flow(flow.PALETTES[3], 1.0, 5).steps(2.0, True)), EMBERS)
+        self.assertEqual(flow.encode(flow.Flow(((0.93, 0.5), (0.07, 0.5)) * 3, 200.0, 100).steps(2.5)), CROWDED)
+
+    def test_light_rests_on_each_color_and_shows_no_other(self):
+        """Uzak renkler parlakken karışmaz: ışık kendi renginde kısılır, loşken ağır ağır değişir, yeni renginde açılır."""
+        red, blue = (1.0, 0.9), (0.555, 0.8)
+        mine = {flow.lamp_rgb(*red), flow.lamp_rgb(*blue)}
+        for pace in (1.0, 3.85, 8.0, 60.0, 300.0):
+            steps = flow.Flow((red, blue), pace, 68).steps()
+            self.assertEqual({s.rgb for s in steps}, mine)
+            self.assertAlmostEqual(sum(s.ms for s in steps), pace * 2000)
+            for before, s in zip(steps[-1:] + steps[:-1], steps):
+                if s.note:
+                    self.assertGreaterEqual(s.ms, pace * 1000 * 0.57)
+                if s.rgb != before.rgb:
+                    self.assertEqual((before.bright, s.bright), (17, 17))
+                    self.assertTrue(min(pace * 1000 * 0.12, 1200) <= s.ms <= 1240, s.ms)  # ani değil
+        near = flow.Flow((red, (0.05, 0.9)), 8.0).steps()  # yakınlar birbirine süzülür
+        self.assertEqual([(s.ms, bool(s.note), s.bright) for s in near], [(4000, False, 60), (4000, True, 60)] * 2)
+
+    def test_yeelights_own_flow_is_understood(self):
+        got, steps = flow.decode("0,1,3000,1,16711680,22,3000,1,65280,22,3000,1,255,22,3000,1,9055202,22")
+        self.assertEqual((len(got.colors), got.pace, got.bright, [s.place for s in steps]), (4, 3.0, 22, [0, 1, 2, 3]))
+        got, steps = flow.decode("0,0,1000,2,2700,100,500,7,0,0,1000,1,255,1", lambda kelvin: 0xFFAA55)
+        self.assertEqual([(s.rgb, s.place) for s in steps], [(0xFFAA55, 0), (0xFFAA55, 0), (255, 1)])
+        self.assertEqual((len(got.colors), got.pace), (2, 1.25))
+        cut = "0,1," + ",".join(["1500,1,16734720,22"] * 14)
+        self.assertEqual(len(flow.decode(cut[:255])[1]), 13)
+
+    def test_nonsense_is_refused(self):
+        pick = random.Random(2)
+        for bad in ("", None, "0", "a,b", "0,1,5", "0,1,0,1,1,1", "0,1,3000,9,1,1", "0,1,3000,7,0,0", "0,1," + "9" * 9000, "0,1,-5,1,2,3", ["x"]):
+            self.assertIsNone(flow.decode(bad), bad)
+        for _ in range(3000):  # ne gelirse gelsin çökmez
+            read = flow.decode(",".join(str(pick.choice((0, 1, 2, 7, 10, 50, 300, 301, 302, 1001, 1002, 10 ** 9, -1))) for _ in range(pick.randint(2, 40))))
+            if read:
+                self.assertTrue(flow.FEWEST <= len(read[0].colors) <= flow.MOST and flow.FASTEST <= read[0].pace <= flow.SLOWEST)
+                flow.Player(read[1], 0.0).at(pick.random() * 100)
+
+    def test_player_follows_the_steps(self):
+        steps = flow.Flow(((0.0, 1.0), (0.05, 1.0), (0.1, 1.0)), 2.0, 50).steps(0.4)  # hepsi yakın: 1 sn geçiş, 1 sn bekleme
+        player = flow.Player(steps, 100.0, (0.0, 0.0, 1.0, 10), 0.4)
+        self.assertEqual(player.at(100.0), ((0.0, 0.0, 1.0, 10), 0.4))
+        for at, place in (100.5, 0.7), (101.0, 1), (101.9, 1), (102.5, 1.5), (103.5, 2), (104.5, 2.5), (105.5, 0), (106.5, 0.5), (6106.5, 0.5):
+            self.assertAlmostEqual(player.at(at)[1], place, delta=0.01, msg=at)
+        self.assertEqual(player.at(103.0)[0][3], 50)
+        far = flow.Flow(((0.0, 1.0), (0.5, 1.0)), 4.0, 80)
+        back = flow.Player(far.steps(0.2, True), 100.0, (0.5, 0.0, 0.0, 40), 0.2)  # kısılmaya yeni başlamış: kendi rengine döner
+        self.assertAlmostEqual(back.at(100.15)[1], 0.1, delta=0.01)
+        self.assertEqual((back.at(100.35)[0], back.at(101.0)[1]), ((1.0, 0.0, 0.0, 80), 0))
+        light, place = flow.Player(far.steps(), 100.0).at(100.61 + 2.32 + 0.55 + 0.26)  # loşken, dönüşün ortası
+        self.assertLess(light[3], 25)
+        self.assertTrue(0.4 < place < 0.6 and light[0] > 0.4 and light[1] > 0.4)
+
+
+NORTH = "0,1,1210,1,196425,60,4000,7,16716484,40,4000,1,327679,60,4640,7,196425,41,1110,1,327679,15,1040,1,2951167,15,1210,1,2951167,60,4640,7,327679,42,1110,1,2951167,15,1040,1,16716484,15,1210,1,16716484,60,4640,7,2951167,43,1110,1,16716484,15,1040,1,196425,15"
+NORTH_QUICK = "0,1,300,1,2951167,60,4640,7,327679,42,1110,1,2951167,15,1040,1,16716484,15,1210,1,16716484,60,4640,7,2951167,43,1110,1,16716484,15,1040,1,196425,15,1210,1,196425,60,4000,7,16716484,40,4000,1,327679,60,4640,7,196425,41,1110,1,327679,15,1040,1,2951167,15"
+EMBERS = "0,1,300,1,16736770,5,500,7,16719872,42,500,1,16715008,5,500,7,16736770,43,500,1,16711936,5,500,7,16715008,40,500,1,16719872,5,500,7,16711936,41"
+CROWDED = "0,1,1240,1,16742455,25,1440,1,16742455,100,196000,7,16725880,63,1320,1,16742455,25,1240,1,16725880,25,1440,1,16725880,100,196000,7,16742455,64,1320,1,16725880,25,1240,1,16742455,25,1440,1,16742455,100,196000,7,16725880,65,1320,1,16742455,25,1240,1,16725880,25,1440,1,16725880,100,100000,7,16742455,60,100000,1,16742455,100,100000,7,16725880,61,100000,1,16725880,100,196000,7,16742455,62,1320,1,16725880,25"
+
+
 class EndToEnd(unittest.TestCase):
     def visible(self, s):
         keys = {"1": ("rgb",), "2": ("ct",), "3": ("hue", "sat")}[s["color_mode"]]
@@ -225,7 +364,7 @@ class EndToEnd(unittest.TestCase):
                 fake.music[0].close()
             return frame((1, tuple(int(c * 255) for c in colorsys.hsv_to_rgb(n[0] % 40 / 40, 1, 1))))
         self.play(fake, 2.0, grab)
-        self.assertGreaterEqual(len(fake.music), 2)
+        self.assertGreaterEqual(fake.joined, 2)
         self.assertEqual(self.visible(fake.state), self.visible(fake.before))
 
 
@@ -240,7 +379,7 @@ class Sources(unittest.TestCase):
             frames[0] += 1
             return frame((1, self.scene))
         t = threading.Thread(target=run, args=(grab, None, Look(), stop),
-                             kwargs={"on_color": lambda c, b: seen.append((c, b)), "source": source})
+                             kwargs={"on_color": lambda c, b, _: seen.append((c, b)), "source": source})
         t.start()
         for seconds, action in steps:
             time.sleep(seconds)
@@ -373,7 +512,7 @@ class EngineThread(unittest.TestCase):
         FakeScreen.opened = []
         options = dict(screen=FakeScreen, bulb=lambda ip: Bulb(ip, fake.port), find=lambda: [Lamp("127.0.0.1")], check=lambda ip: True)
         return Engine(Look(), "127.0.0.1", on_state=lambda s, m: self.states.append((s, m)),
-                      on_color=lambda c, b: self.colors.append((c, b)), **(options | kw))
+                      on_color=lambda c, b, _: self.colors.append((c, b)), **(options | kw))
 
     def until(self, test, seconds=5):
         end = time.monotonic() + seconds
@@ -560,6 +699,17 @@ class Settings(unittest.TestCase):
         s = settings.load()
         self.assertEqual((s["manual"], s["hue"], s["sat"], s["bright"]), (True, 0.75, 1.0, 1))
 
+    def test_broken_sets_are_skipped(self):
+        import app
+        good = {"name": "iyi", "colors": "0.1,1;0.2,1", "pace": 5}
+        sets = app.read_sets([good, 3, None, {}, good | {"name": 5}, good | {"name": " \n"}, good | {"name": "x", "colors": "0.1,1"},
+                              good | {"name": "y", "colors": None}, good | {"name": "z", "pace": "5"}, good | {"pace": 9}, good | {"name": "hızlı", "pace": 1e999}])
+        self.assertEqual([(n, p) for n, _, p in sets], [("iyi", 5.0), ("hızlı", 300.0)])
+        self.assertEqual(len(app.read_sets([good | {"name": str(i)} for i in range(500)])), 12)
+        settings.path().parent.mkdir(parents=True, exist_ok=True)
+        settings.path().write_text('{"sets": "x", "set": 4}', encoding="utf-8")
+        self.assertEqual((settings.load()["sets"], settings.load()["set"]), ([], ""))
+
     def test_default_look_keeps_the_approved_feel(self):
         slow, fast = Look().smoothing()
         self.assertAlmostEqual(slow, Smoother().slow, places=3)
@@ -682,13 +832,13 @@ class Lamps(unittest.TestCase):
         fake = FakeBulb()
         b = self.run_on(fake)
         self.assertEqual(int(fake.state["rgb"]), 0xFF0000)
-        n = len(fake.streamed)
+        n = len(fake.sent)
         fake.apply("set_rgb", [0x0000FF])
         fake.apply("set_bright", [77])
         self.until(lambda: b.bright == 77)
         self.assertAlmostEqual(b.hue, 2 / 3, delta=0.01)
         self.wait(1.5)
-        self.assertEqual((len(fake.streamed), fake.state["rgb"], fake.state["bright"]), (n, str(0x0000FF), "77"))
+        self.assertEqual((len(fake.sent), fake.state["rgb"], fake.state["bright"]), (n, str(0x0000FF), "77"))
         b.hue = 1 / 3  # sonra yine uygulamadan değiştirilebilmeli
         self.until(lambda: fake.state["rgb"] == str(0x00FF00))
         self.assertEqual(settings.load()["bright"], 77)
@@ -696,12 +846,12 @@ class Lamps(unittest.TestCase):
     def test_white_from_another_app_moves_to_the_white_page_and_stays(self):
         fake = FakeBulb()
         b = self.run_on(fake)
-        n = len(fake.streamed)
+        n = len(fake.sent)
         fake.apply("set_ct_abx", [2700])
         self.until(lambda: b.white)
         self.assertEqual(self.app.kelvin_of(b.cool), 2700)
         self.wait(1.5)
-        self.assertEqual(len(fake.streamed), n)  # kendi verdiği beyaz ona geri yollanmaz
+        self.assertEqual(len(fake.sent), n)  # kendi verdiği beyaz ona geri yollanmaz
         b.bright = 15
         self.until(lambda: fake.state["bright"] == "15")
         self.wait(1.5)
@@ -720,12 +870,12 @@ class Lamps(unittest.TestCase):
         for cool, kelvin in ((0.0, "1700"), (1.0, "6500")):
             b.cool = cool
             self.until(lambda: fake.state["ct"] == kelvin)  # noqa: B023
-        n = len(fake.streamed)
+        n = len(fake.sent)
         for i in range(30):  # sürüklerken renkli ışığa geri düşmez
             b.cool, b.bright = 1 - i / 60, 40 + i
             self.wait(0.03)
         self.wait(1.6)
-        self.assertEqual({m for m, _ in fake.streamed[n:]}, {"set_ct_abx", "set_bright"})
+        self.assertEqual({m for _, m, _ in fake.sent[n:]}, {"set_ct_abx", "set_bright"})
         self.assertEqual((fake.state["ct"], fake.state["bright"], b.white), (str(self.app.kelvin_of(b.cool)), "69", True))
         b.toggleLamp()
         self.until(lambda: fake.state["power"] == "off")
@@ -747,9 +897,356 @@ class Lamps(unittest.TestCase):
         b.toggle()
         self.until(lambda: fake.state["bright"] == "40" and fake.state["ct"] == str(self.app.kelvin_of(0.2)))
         self.wait(1.2)
-        self.assertNotIn("set_rgb", [m for m, _ in fake.streamed])
+        self.assertNotIn("set_rgb", [m for _, m, _ in fake.sent])
         fake.power_cut()
         self.until(lambda: fake.state["ct"] == str(self.app.kelvin_of(0.2)) and fake.state["bright"] == "40", 10)
+
+    # --- telefondaki Lumune ile aynı anda ---
+    def phone(self, fake, *orders):
+        """Telefon gibi: ekran izleniyorsa önce Music Mode'u bitirir, sonra kendi ışığını verir."""
+        if fake.state["music_on"] == "1":
+            fake.apply("set_music", [0])
+        for method, *p in orders:
+            fake.apply(method, p)
+
+    def test_own_color_leaves_music_mode_and_tells_the_phone_at_once(self):
+        fake = FakeBulb()
+        b = self.run_on(fake)
+        self.assertEqual((fake.joined, fake.state["music_on"]), (0, "0"))
+        phone, heard = socket.create_connection(("127.0.0.1", fake.port)), []
+
+        def ear():
+            for line in phone.makefile("r", encoding="utf-8"):
+                heard.append((time.monotonic(), json.loads(line)["params"]))
+        threading.Thread(target=ear, daemon=True).start()
+        self.addCleanup(phone.close)
+        self.wait(0.2)
+        clicked = time.monotonic()
+        b.hue = 1 / 3
+        self.until(lambda: heard)
+        self.assertEqual(heard[0][1], {"rgb": 0x00FF00})
+        self.assertLess(heard[0][0] - clicked, 0.25)
+
+    def test_phone_moves_the_sliders_at_once(self):
+        fake = FakeBulb()
+        b = self.run_on(fake)
+        n, slowest = len(fake.sent), 0
+        for i in range(1, 9):  # telefonda parmak kayıyor
+            began = time.monotonic()
+            self.phone(fake, ("set_bright", 40 + i))
+            self.until(lambda: b.bright == 40 + i)  # noqa: B023
+            slowest = max(slowest, time.monotonic() - began)
+            self.wait(0.12)
+        self.assertLess(slowest, 0.15)
+        self.phone(fake, ("set_rgb", 0x0000FF), ("set_ct_abx", 2700))
+        self.until(lambda: b.white)
+        self.wait(1.6)
+        self.assertEqual((len(fake.sent), b.bright, fake.state["ct"]), (n, 48, "2700"))
+
+    def test_phone_takes_over_while_following_the_screen(self):
+        for held, orders, want in ((False, [("set_rgb", 0x0000FF)], (2 / 3, False)), (True, [("set_ct_abx", 2700)], None),
+                                   (False, [("set_bright", 33)], (1 / 3, False))):
+            with self.subTest(orders):
+                fake = FakeBulb()
+                b = self.run_on(fake, manual=False)
+                self.assertEqual((fake.state["music_on"], fake.state["rgb"]), ("1", str(0x00FF00)))
+                b.held = held
+                self.phone(fake, *orders)
+                self.until(lambda: b.manual, 2)
+                self.wait(2)
+                self.assertEqual((b.state, b.held, fake.joined, fake.state["music_on"]), ("on", False, 1, "0"))
+                if want:
+                    self.assertAlmostEqual(b.hue, want[0], delta=0.01)
+                self.assertEqual((b.white, b.bright), (want is None, int(fake.state["bright"])))
+                self.phone(fake, ("set_bright", 21))  # sonrası da anında
+                self.until(lambda: b.bright == 21, 1)
+                b.manual = False  # yeniden ekran
+                self.until(lambda: fake.state["music_on"] == "1" and fake.state["rgb"] == str(0x00FF00) and fake.state["color_mode"] == "1")
+                b.toggle()
+                self.until(lambda: b.state == "off")
+                b.link.shut()
+
+    def test_a_dropped_stream_is_not_a_takeover(self):
+        fake = FakeBulb()
+        b = self.run_on(fake, manual=False)
+        fake.end_music()
+        self.until(lambda: fake.joined == 2 and fake.state["music_on"] == "1", 3)
+        self.wait(0.8)
+        self.assertEqual((b.manual, b.state), (False, "on"))
+
+    def test_phone_switches_the_lamp_off_and_on_with_another_light(self):
+        for manual in (True, False):
+            with self.subTest(manual=manual):
+                fake = FakeBulb(off_ends_music=True)
+                b = self.run_on(fake, manual=manual)
+                fake.apply("set_power", ["off"])
+                self.until(lambda: b.dark, 4)
+                if manual:
+                    fake.apply("set_scene", ["color", 0x0000FF, 55])
+                    self.until(lambda: not b.dark and b.bright == 55)
+                    self.wait(1.5)
+                    self.assertEqual((fake.state["rgb"], fake.state["bright"]), (str(0x0000FF), "55"))
+                else:
+                    fake.apply("set_power", ["on"])
+                    self.until(lambda: fake.state["music_on"] == "1" and not b.dark)
+                    self.assertFalse(b.manual)
+                b.link.shut()
+
+    def test_screen_starts_flowing_before_the_fast_way_is_ready(self):
+        fake = FakeBulb()
+        b = self.run_on(fake)
+        fake.delay = 2.5
+        began = time.monotonic()
+        b.manual = False
+        self.until(lambda: fake.state["rgb"] == str(0x00FF00), 2)
+        self.assertEqual((fake.joined, b.state), (0, "on"))
+        self.until(lambda: fake.joined == 1, 4)
+        self.assertGreater(time.monotonic() - began, 2.2)
+        b.manual = True  # vazgeçince hızlı yol kapanır
+        self.until(lambda: fake.state["music_on"] == "0" and fake.state["rgb"] == str(0xFF0000))
+
+    def test_firewall_is_explained_when_the_screen_is_chosen_later(self):
+        fake, real = FakeBulb(), FakeBulb.obey
+        fake.obey = lambda method, p: ["ok"] if method == "set_music" else real(fake, method, p)
+        b = self.run_on(fake)
+        b.manual = False
+        self.until(lambda: len([1 for _, m, _ in fake.sent if m == "set_music"]) == 1)
+        b.engine.bulb._knocks, b.engine.bulb._knocked = 3, 0.0  # 18 saniye beklemeden
+        self.until(lambda: b.state == "lost")
+        self.assertIn("güvenlik duvarında", b.message)
+        b.manual = True
+        fake.obey = lambda method, p: real(fake, method, p)
+        self.until(lambda: b.state == "on")
+
+    def test_dragging_stays_under_the_lamps_limit(self):
+        fake = FakeBulb()
+        b = self.run_on(fake)
+        n, began = len(fake.sent), time.monotonic()
+        while time.monotonic() - began < 12:
+            b.hue = (time.monotonic() - began) / 12
+            self.wait(0.02)
+        b.hue = 0.5
+        self.until(lambda: fake.state["rgb"] == str(0x00FFFF), 0.6)  # bırakılınca son hâli bekletmez
+        times = [t for t, *_ in fake.sent[n:]]
+        self.assertTrue(24 <= len(times) <= 45, len(times))
+        self.assertGreater(min(b - a for a, b in zip(times, times[1:])), 0.08)
+
+    def test_last_light_is_the_same_on_both_sides(self):
+        fake = FakeBulb()
+        b = self.open(fake)
+        self.until(lambda: settings.load()["seen"] == "2:6500:29")
+        self.assertEqual((b.hue, b.bright), (0.0, 40))  # ilk görülen ışık bizim rengimizi ezmez
+        self.phone(fake, ("set_rgb", 0x0000FF), ("set_bright", 70))  # Lumune açık ama durmuş
+        self.until(lambda: b.bright == 70)
+        self.assertAlmostEqual(b.hue, 2 / 3, delta=0.01)
+        b.toggle()
+        self.until(lambda: b.state == "on" and settings.load()["seen"] == "")
+        b.hue = 0.0
+        self.until(lambda: fake.state["rgb"] == str(0xFF0000))
+        b.leave(5)  # uygulama kapanıyor: ampul eski ışığına döner, bizim rengimiz kalır
+        b.link.shut()
+        self.assertEqual((fake.state["rgb"], settings.load()["seen"], settings.load()["hue"]), (str(0x0000FF), f"1:{0x0000FF}:70", 0.0))
+        again = lambda: self.open(fake, **settings.load())  # noqa: E731
+        b = again()
+        self.wait(0.5)
+        self.assertEqual(b.hue, 0.0)
+        b.link.shut()
+        self.phone(fake, ("set_rgb", 0x00FF00))  # Lumune kapalıyken telefondan
+        b = again()
+        self.until(lambda: abs(b.hue - 1 / 3) < 0.01)
+        b.link.shut()
+        self.wait(0.7)
+        self.phone(fake, ("set_rgb", 0xFFFF00))
+        saved = settings.load()
+        self.app.Link = lambda *a: Link(*a, port=fake.port)
+        b.begin = b.toggle  # Windows ile birlikte açılıp hemen başlıyor
+        settings.save(saved)
+        self.bridge = b = self.app.Bridge(lambda: [LAPTOP], lambda *a, **k: Engine(
+            *a, screen=FakeScreen, bulb=lambda ip: Bulb(ip, fake.port), check=lambda ip: True, find=lambda: [], **k))
+        n = len(fake.sent)
+        b.begin()
+        b.toggle()
+        self.until(lambda: b.state == "on" and abs(b.hue - 1 / 6) < 0.01)
+        self.wait(1)
+        self.assertEqual((fake.state["rgb"], len(fake.sent)), (str(0xFFFF00), n))
+
+    def test_a_lamp_that_was_off_goes_off_again(self):
+        fake = FakeBulb(power="off", color_mode="1", rgb=str(0x0000FF), bright="70")  # telefondan mavi yapılıp söndürülmüş
+        b = self.open(fake, seen="2:6500:29")
+        b.toggle()
+        self.until(lambda: b.state == "on" and b.bright == 70)
+        self.wait(0.5)
+        self.assertEqual((fake.state["power"], fake.state["rgb"]), ("on", str(0x0000FF)))
+        b.toggle()
+        self.until(lambda: b.state == "off")
+        self.assertEqual((fake.state["power"], fake.state["rgb"], b.bright), ("off", str(0x0000FF), 70))
+
+    def test_stopping_returns_to_the_light_the_phone_gave(self):
+        fake = FakeBulb()
+        b = self.run_on(fake)
+        self.phone(fake, ("set_rgb", 0x0000FF), ("set_bright", 70))
+        self.until(lambda: b.bright == 70)
+        self.wait(0.2)
+        b.hue = 1 / 3
+        self.until(lambda: fake.state["rgb"] == str(0x00FF00))
+        b.toggle()
+        self.until(lambda: b.state == "off")
+        self.assertEqual((fake.state["rgb"], fake.state["bright"], fake.state["color_mode"]), (str(0x0000FF), "70", "1"))
+
+    def test_waking_from_sleep_keeps_what_the_phone_did_meanwhile(self):
+        for slept in (True, False):  # uyumadıysa lamba elektriği kesilip gelmiş demektir: bizim rengimiz
+            with self.subTest(slept=slept):
+                fake = FakeBulb()
+                b = self.run_on(fake)
+                if slept:
+                    b.link._beat -= 3600
+                fake.told.clear()
+                fake.state.update(rgb=str(0x0000FF), bright="70")
+                for conn in list(fake.controls):
+                    conn.shutdown(socket.SHUT_RDWR)
+                fake.controls.clear()
+                self.wait(3)
+                self.assertEqual((fake.state["rgb"], fake.state["bright"]), (str(0x0000FF), "70") if slept else (str(0xFF0000), "40"))
+                self.assertEqual(b.bright, 70 if slept else 40)
+                b.link.shut()
+
+    # --- akış ---
+    def test_flow_runs_in_the_lamp_and_shows_here(self):
+        fake = FakeBulb()
+        b = self.run_on(fake)
+        n = len(fake.sent)
+        b.flowSpeed = 1.0
+        b.kind = 2
+        self.until(lambda: fake.state["flowing"] == "1")
+        self.assertEqual(flow.decode(fake.state["flow_params"])[0].bright, 40)
+        self.wait(1.7)
+        self.assertEqual([m for _, m, _ in fake.sent[n:]], ["start_cf", "start_cf"])  # önce hemen görünsün, sonra kendi hızında sürsün
+        places = []
+        for _ in range(25):
+            self.wait(0.1)
+            places.append(b.flowPlace)
+        self.assertEqual(len(fake.sent), n + 2)  # sonrası lambanın işi
+        self.assertGreater(len({round(p) for p in places}), 2)
+        self.assertGreater(b.light.hsvSaturationF(), 0.1)
+        self.assertEqual((settings.load()["flow"], b.palette), (True, 0))
+        b.kind = 0
+        self.until(lambda: fake.state["flowing"] == "0" and fake.state["rgb"] == str(0xFF0000) and fake.state["bright"] == "40")
+        self.until(lambda: b.flowPlace == -1)
+
+    def test_own_flows_are_kept_by_name(self):
+        fake = FakeBulb()
+        b = self.run_on(fake)
+        b.kind = 2
+        mine = ((0.1, 0.9), (0.6, 0.5))
+        b._set_colors(mine, 0)
+        b.flowSpeed = 0.5
+        pace = b.saved["pace"]
+        self.assertEqual((b.palette, b.setName, b.saveSet("  Film \n gecesi "), b.ownSets, b.palette, b.setName), (-1, "", True, ["Film gecesi"], 4, "Film gecesi"))
+        self.assertEqual(len(b.setTones), 5)
+        b.choosePalette(3)
+        self.assertEqual((b.palette, b.setName, b.saved["pace"]), (3, "", pace))  # hazır takım hıza dokunmaz
+        b.flowSpeed = 0.9
+        b.choosePalette(4)
+        self.assertEqual((b.palette, b.saved["pace"]), (4, round(pace, 3) if b.saved["pace"] != pace else pace))
+        self.until(lambda: len(flow.decode(fake.state["flow_params"])[0].colors) == 2)
+        b.tuneColor(1, 0.3, 1.0)
+        self.assertEqual((b.palette, b.setName, b.saveSet("Film gecesi"), b.ownSets, b.palette), (-1, "Film gecesi", True, ["Film gecesi"], 4))  # aynı adla yenilenir
+        b.saveSet("Uyku")  # seçiliyken adı değişir
+        b.tuneColor(1, 0.8, 1.0)
+        b.saveSet("Salon")
+        b.saveSet("Uyku")  # başkasının üstüne yazmaz
+        self.assertEqual((b.ownSets, b.palette, b.saveSet(" \u200b\t ")), (["Uyku", "Uyku 2"], 5, False))
+        self.wait(0.8)
+        again = settings.load()
+        self.assertEqual((self.app.read_sets(again["sets"]), again["set"]), ([(n, c, round(p, 3)) for n, c, p in b.sets], "Uyku 2"))
+        b.dropSet()
+        self.assertEqual((b.ownSets, b.palette, len(b.flowColors)), (["Uyku"], -1, 2))  # renkler dizili kalır
+        b.dropSet()  # seçili değilken bir şey silinmez
+        for i in range(20):
+            b.tuneColor(0, i / 20, 1.0)
+            b.saved["set"] = ""
+            b.saveSet("a" * 60)
+        self.assertEqual((len(b.ownSets), len(set(b.ownSets)), max(map(len, b.ownSets))), (12, 12, 24))
+        self.assertEqual([n for n, *_ in self.app.read_sets(b.saved["sets"])], b.ownSets)
+        self.phone(fake, ("start_cf", 0, 1, flow.encode(flow.Flow(flow.PALETTES[1], 4.0, 50).steps())[4:]))
+        self.until(lambda: b.palette == 1)
+        self.assertEqual(b.setName, "")  # başka yerden gelen renkler kullanıcının takımı değildir
+
+    def test_changing_a_flow_color_shows_that_color_first(self):
+        fake = FakeBulb()
+        b = self.open(fake, flow=True)
+        b.toggle()
+        self.until(lambda: fake.state["flowing"] == "1")
+        self.wait(1.5)
+        for i in range(12):  # üçüncü renk sürükleniyor
+            b.tuneColor(2, 0.1 + i / 100, 1.0)
+            self.wait(0.05)
+        self.wait(0.3)
+        first = flow.decode(fake.state["flow_params"])[1][0]
+        self.assertEqual((first.ms // 10, first.rgb, first.place), (30, flow.lamp_rgb(0.21, 1.0), 2.0))
+        self.assertAlmostEqual(b.flowPlace, 2, delta=0.3)
+        self.wait(1.4)
+        self.assertNotIn(30, [s.ms // 10 for s in flow.decode(fake.state["flow_params"])[1]])
+        self.assertEqual((b.addColor(), len(b.flowColors)), (4, 5))
+        self.assertEqual((b.addColor(), b.addColor(), len(b.flowColors)), (5, 5, 6))
+        for _ in range(6):
+            b.dropColor(0)
+        self.assertEqual(len(b.flowColors), 2)
+        self.until(lambda: len(flow.decode(fake.state["flow_params"])[0].colors) == 2)
+        b.choosePalette(3)
+        self.until(lambda: flow.decode(fake.state["flow_params"])[1][0].rgb == flow.lamp_rgb(*flow.PALETTES[3][0]))
+        self.assertEqual(b.palette, 3)
+
+    def test_flow_started_on_the_phone_appears_here_and_is_left_alone(self):
+        fake = FakeBulb()
+        b = self.run_on(fake)
+        n = len(fake.sent)
+        sent = flow.encode(flow.Flow(flow.PALETTES[1], 1.5, 77).steps())
+        fake.apply("start_cf", [0, 1, sent[4:]])
+        self.until(lambda: b.kind == 2, 0.3)
+        self.assertEqual((b.palette, b.bright, round(b.saved["pace"], 2)), (1, 77, 1.5))
+        self.wait(2.5)
+        self.assertGreaterEqual(b.flowPlace, 0)
+        self.assertEqual((len(fake.sent), fake.state["flow_params"]), (n, sent))
+        fake.apply("set_rgb", [0x0000FF])  # telefonda renge dönüldü
+        self.until(lambda: b.kind == 0, 0.3)
+        self.assertAlmostEqual(b.hue, 2 / 3, delta=0.01)
+        fake.apply("start_cf", [0, 1, "3000,1,16711680,22,3000,1,65280,22,3000,1,255,22"])  # Yeelight'tan
+        self.until(lambda: b.kind == 2 and len(b.flowColors) == 3)
+        b.bright = 30  # buradan da değiştirilebilir
+        self.until(lambda: flow.decode(fake.state["flow_params"])[0].bright == 30)
+
+    def test_phone_starts_a_flow_while_following_the_screen(self):
+        fake = FakeBulb()
+        b = self.run_on(fake, manual=False)
+        bright = int(fake.state["bright"])
+        self.phone(fake, ("start_cf", 0, 1, flow.encode(flow.Flow(flow.PALETTES[2], 4.0, bright).steps())[4:]))
+        self.until(lambda: b.manual and b.kind == 2, 2)
+        self.wait(1.5)
+        self.assertEqual((fake.state["flowing"], b.palette, fake.state["music_on"]), ("1", 2, "0"))
+        b.manual = False
+        self.until(lambda: fake.state["flowing"] == "0" and fake.state["rgb"] == str(0x00FF00))
+
+    def test_flow_survives_off_and_on_and_stop_returns_to_the_old_flow(self):
+        old = "0,1,3000,1,16711680,22,3000,1,65280,22"
+        fake = FakeBulb(flowing="1", flow_params=old, color_mode="1")
+        b = self.run_on(fake)
+        self.assertEqual(fake.state["flowing"], "0")
+        b.kind = 2
+        self.until(lambda: fake.state["flowing"] == "1")
+        self.wait(1.6)
+        b.toggleLamp()
+        self.until(lambda: fake.state["power"] == "off")
+        self.wait(0.5)
+        fake.state["flowing"] = "0"
+        b.toggleLamp()
+        self.until(lambda: fake.state["flowing"] == "1" and len(flow.decode(fake.state["flow_params"])[0].colors) == 4)
+        fake.power_cut()
+        fake.state["flowing"] = "0"
+        self.until(lambda: fake.state["flowing"] == "1" and fake.state["flow_params"] != old, 10)
+        b.toggle()
+        self.until(lambda: b.state == "off")
+        self.assertEqual((fake.state["flowing"], fake.state["flow_params"]), ("1", old))
 
     def test_own_edits_are_not_mistaken_for_another_app(self):
         fake = FakeBulb()
@@ -922,7 +1419,7 @@ class Lamps(unittest.TestCase):
 
         def engine(*a, **k):
             return Engine(*a, **k | {"bulb": lambda ip: Walled(ip, fake.port)})
-        b = self.first_open(fake, [Lamp("127.0.0.1", mac="m1")], engine)
+        b = self.first_open(fake, [Lamp("127.0.0.1", mac="m1")], engine, manual=False)
         self.until(lambda: b.linkState == "connected")
         b.stepOn()
         self.until(lambda: b.step == "fail")

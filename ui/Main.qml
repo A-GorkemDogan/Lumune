@@ -15,6 +15,11 @@ Window {
     property int page: lumune.manual ? 1 : 0          // 0 ekran, 1 kendi rengim, 2 ampul
 
     function percent(n) { return qsTr("%%1").arg(n) }
+    function hueName(hue, sat) {
+        return sat < 0.08 ? qsTr("Beyaz")
+             : [qsTr("Kırmızı"), qsTr("Turuncu"), qsTr("Sarı"), qsTr("Yeşil"), qsTr("Yeşil"), qsTr("Yeşil"), qsTr("Turkuaz"), qsTr("Mavi"), qsTr("Mavi"), qsTr("Mor"), qsTr("Pembe"), qsTr("Pembe")][Math.floor(hue * 12 + 0.5) % 12]
+    }
+    function satName(sat) { return sat < 0.08 ? qsTr("Beyaz") : sat < 0.4 ? qsTr("Pastel") : sat < 0.8 ? qsTr("Canlı") : qsTr("En canlı") }
 
     // Kaynak saatin yanındaki menüden değişirse sayfa da ona uyar.
     Connections {
@@ -146,7 +151,7 @@ Window {
         word: ({ off: qsTr("Başlat"), error: qsTr("Yeniden dene"), searching: qsTr("Aranıyor"), connecting: qsTr("Bağlanıyor"),
                  on: win.lumune.dark ? (hovered || visualFocus ? qsTr("Aç") : qsTr("Kapalı")) : hovered || visualFocus ? qsTr("Durdur") : qsTr("Açık"), lost: qsTr("Bekliyor"), stopping: qsTr("Kapanıyor") })[win.mode]
         hint: ({ off: win.lumune.manual ? qsTr("Seçtiğin rengi odana taşı") : qsTr("Ekranın ışığını odana taşı"), error: "", searching: qsTr("Ampul ev ağında aranıyor"),
-                 connecting: qsTr("Ampul hazırlanıyor"), on: win.lumune.dark ? qsTr("Tıklayınca yanar") : win.lumune.manual ? qsTr("Senin rengin") : win.lumune.held ? qsTr("Renk sabit") : qsTr("Işık ekranı izliyor"), lost: qsTr("Ampule ulaşılamıyor"),
+                 connecting: qsTr("Ampul hazırlanıyor"), on: win.lumune.dark ? qsTr("Tıklayınca yanar") : win.lumune.manual ? (win.lumune.kind === 2 ? qsTr("Renklerin akıyor") : qsTr("Senin rengin")) : win.lumune.held ? qsTr("Renk sabit") : qsTr("Işık ekranı izliyor"), lost: qsTr("Ampule ulaşılamıyor"),
                  stopping: qsTr("Ampul eski ışığına dönüyor") })[win.mode]
         hintColor: win.lit ? Qt.alpha(Theme.text, 0.75) : Theme.faint  // dolunayın üstünde de okunsun
         onClicked: win.lumune.press()
@@ -337,7 +342,7 @@ Window {
         opacity: win.intro * (win.lumune.message && !win.landing ? 1 : win.clear)
         readonly property string dot: "  ·  "
         text: win.lumune.message ? qsTr(win.lumune.message)
-              : (win.lit ? qsTr("Lamba yanıyor") + dot + qsTr("Parlaklık") + " " + win.percent(win.lumune.level)
+              : (win.lit ? qsTr("Lamba yanıyor") + dot + qsTr("Parlaklık") + " " + win.percent(win.lumune.manual && win.lumune.kind === 2 ? win.lumune.bright : win.lumune.level)
               : win.on ? qsTr("Lamba kapalı") + dot + qsTr("Yakınca kaldığı yerden sürer")
               : win.mode === "off" && win.lumune.linkState === "unreachable" ? qsTr("Ampule ulaşılamıyor. Elektriği açık mı?")
               : win.mode === "off" && win.lampSeen ? (win.lampLit ? qsTr("Lamba yanıyor") + dot + qsTr("Durdurduğunda bu ışığa döner") : qsTr("Lamba kapalı") + dot + qsTr("Başlatınca yanar"))
@@ -481,74 +486,75 @@ Window {
         }
 
         Page {
-            y: -(height + colorPart.height - parts.height) / 2   // Renk / Beyaz değişince başlıklar yerinde kalır
+            y: -(height + colorPart.height - parts.height + about.implicitHeight - about.height) / 2   // Renk, Beyaz, Akış değişince başlıklar yerinde kalır
             shown: win.page === 1
 
             Column {
                 spacing: 14
                 width: parent.width
                 Tabs {
-                    options: [qsTr("Renk"), qsTr("Beyaz")]
-                    current: win.lumune.white ? 1 : 0
+                    options: [qsTr("Renk"), qsTr("Beyaz"), qsTr("Akış")]
+                    current: win.lumune.kind
                     size: 20
-                    onPicked: index => win.lumune.white = index === 1
+                    onPicked: index => win.lumune.kind = index
                 }
                 Label {
+                    id: about
                     width: parent.width
                     wrapMode: Text.WordWrap
                     color: Theme.faint
                     text: qsTr("Ekran izlenmez. Işık burada seçtiğin renkte ve parlaklıkta kalır.")
+                    height: win.lumune.kind === 2 ? 0.01 : implicitHeight   // akışın sayfası sözsüz anlaşılır; sıfır olsa sıradan çıkar, sayfa zıplar
+                    opacity: win.lumune.kind === 2 ? 0 : 1
+                    Behavior on height { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+                    Behavior on opacity { NumberAnimation { duration: Theme.quick } }
                 }
             }
 
-            Item {   // iki bölüm aynı yerde durur, biri sönerken öteki belirir
+            Item {   // bölümler aynı yerde durur, biri sönerken öteki belirir
                 id: parts
                 width: parent.width
-                height: win.lumune.white ? whitePart.height : colorPart.height
+                height: [colorPart, whitePart, flowPart][win.lumune.kind].height
                 Behavior on height { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
 
                 Column {
                     id: colorPart
                     width: parent.width
                     spacing: 30
-                    opacity: win.lumune.white ? 0 : 1
+                    opacity: win.lumune.kind === 0 ? 1 : 0
                     visible: opacity > 0
-                    enabled: !win.lumune.white
+                    enabled: win.lumune.kind === 0
                     Behavior on opacity { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
 
                     Setting {
                         name: qsTr("Renk")
-                        value: win.lumune.sat < 0.08 ? qsTr("Beyaz")
-                             : [qsTr("Kırmızı"), qsTr("Turuncu"), qsTr("Sarı"), qsTr("Yeşil"), qsTr("Yeşil"), qsTr("Yeşil"), qsTr("Turkuaz"), qsTr("Mavi"), qsTr("Mavi"), qsTr("Mor"), qsTr("Pembe"), qsTr("Pembe")][Math.floor(win.lumune.hue * 12 + 0.5) % 12]
+                        value: win.hueName(win.lumune.hue, win.lumune.sat)
                         Line {
+                            property real shown: win.lumune.hue
+                            Behavior on shown { enabled: !win.dragging; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
                             width: parent.width
-                            value: win.lumune.hue
+                            value: shown
                             stepSize: 0.005
                             tone: win.lumune.ownLight
                             Accessible.name: qsTr("Işığın rengi")
+                            onPressedChanged: win.dragging = pressed
                             onMoved: win.lumune.hue = value
-                            stops: Gradient {
-                                orientation: Gradient.Horizontal
-                                GradientStop { position: 0; color: Qt.hsla(0, 0.6, 0.74, 1) }
-                                GradientStop { position: 1 / 6; color: Qt.hsla(1 / 6, 0.6, 0.74, 1) }
-                                GradientStop { position: 2 / 6; color: Qt.hsla(2 / 6, 0.6, 0.74, 1) }
-                                GradientStop { position: 3 / 6; color: Qt.hsla(3 / 6, 0.6, 0.74, 1) }
-                                GradientStop { position: 4 / 6; color: Qt.hsla(4 / 6, 0.6, 0.74, 1) }
-                                GradientStop { position: 5 / 6; color: Qt.hsla(5 / 6, 0.6, 0.74, 1) }
-                                GradientStop { position: 1; color: Qt.hsla(0, 0.6, 0.74, 1) }
-                            }
+                            stops: Hues {}
                         }
                     }
 
                     Setting {
                         name: qsTr("Canlılık")
-                        value: win.lumune.sat < 0.08 ? qsTr("Beyaz") : win.lumune.sat < 0.4 ? qsTr("Pastel") : win.lumune.sat < 0.8 ? qsTr("Canlı") : qsTr("En canlı")
+                        value: win.satName(win.lumune.sat)
                         Line {
+                            property real shown: win.lumune.sat
+                            Behavior on shown { enabled: !win.dragging; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
                             width: parent.width
-                            value: win.lumune.sat
+                            value: shown
                             stepSize: 0.02
                             tone: win.lumune.ownLight
                             Accessible.name: qsTr("Işığın canlılığı")
+                            onPressedChanged: win.dragging = pressed
                             onMoved: win.lumune.sat = value
                             stops: Gradient {
                                 orientation: Gradient.Horizontal
@@ -561,18 +567,21 @@ Window {
 
                 Setting {
                     id: whitePart
-                    opacity: win.lumune.white ? 1 : 0
+                    opacity: win.lumune.kind === 1 ? 1 : 0
                     visible: opacity > 0
-                    enabled: win.lumune.white
+                    enabled: win.lumune.kind === 1
                     Behavior on opacity { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
                     name: qsTr("Sıcaklık")
                     value: win.lumune.cool < 0.2 ? qsTr("Mum ışığı") : win.lumune.cool < 0.55 ? qsTr("Sıcak") : win.lumune.cool < 0.8 ? qsTr("Doğal") : win.lumune.cool < 0.93 ? qsTr("Gün ışığı") : qsTr("Soğuk")
                     Line {
+                        property real shown: win.lumune.cool
+                        Behavior on shown { enabled: !win.dragging; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
                         width: parent.width
-                        value: win.lumune.cool
+                        value: shown
                         stepSize: 0.01
                         tone: win.lumune.ownLight
                         Accessible.name: qsTr("Beyazın sıcaklığı")
+                        onPressedChanged: win.dragging = pressed
                         onMoved: win.lumune.cool = value
                         stops: Gradient {
                             orientation: Gradient.Horizontal
@@ -584,25 +593,160 @@ Window {
                         }
                     }
                 }
+
+                Column {
+                    id: flowPart
+                    property int picked: -1    // rengi değiştirilen halka
+                    readonly property var tune: win.lumune.flowColors[picked] ?? null
+                    property var shown: ({ hue: 0, sat: 1, tone: Theme.moon })   // sürgüler silinirken değişmesin
+                    onTuneChanged: if (tune) shown = tune
+                    onEnabledChanged: picked = -1
+                    width: parent.width
+                    spacing: 26
+                    opacity: win.lumune.kind === 2 ? 1 : 0
+                    visible: opacity > 0
+                    enabled: win.lumune.kind === 2
+                    Behavior on opacity { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+
+                    Column {
+                        width: parent.width
+                        spacing: 14
+                        Sets {
+                            width: parent.width
+                            names: [qsTr("Kuzey ışığı"), qsTr("Gün batımı"), qsTr("Okyanus"), qsTr("Köz")].concat(win.lumune.ownSets)
+                            tones: win.lumune.setTones
+                            current: win.lumune.palette
+                            suggested: win.lumune.setName
+                            onPicked: index => { flowPart.picked = -1; win.lumune.choosePalette(index) }
+                            onSaved: name => win.lumune.saveSet(name)
+                            onDropped: win.lumune.dropSet()
+                        }
+                        Row {
+                            width: parent.width
+                            spacing: 14
+                            Beads {
+                                width: parent.width - 38
+                                tones: win.lumune.flowColors.map(c => c.tone)
+                                line: win.lumune.flowLine
+                                names: win.lumune.flowColors.map(c => win.hueName(c.hue, c.sat))
+                                picked: flowPart.picked
+                                place: win.lit && win.lumune.manual ? win.lumune.flowPlace : -1
+                                onTapped: index => flowPart.picked = flowPart.picked === index ? -1 : index
+                            }
+                            RingButton {   // bir renk seçiliyken onu çıkarır, değilken yenisini ekler
+                                readonly property bool out: flowPart.picked >= 0
+                                anchors.verticalCenter: parent.verticalCenter
+                                glyph: out ? "cut" : "link"
+                                spoken: out ? qsTr("Rengi çıkar") : qsTr("Renk ekle")
+                                soft: true
+                                enabled: out ? win.lumune.flowColors.length > 2 : win.lumune.flowColors.length < 6
+                                opacity: enabled ? 1 : 0.35
+                                onClicked: {
+                                    if (!out)
+                                        return flowPart.picked = win.lumune.addColor()
+                                    const gone = flowPart.picked
+                                    flowPart.picked = -1
+                                    win.lumune.dropColor(gone)
+                                }
+                            }
+                        }
+                    }
+
+                    Item {   // renk seçiliyken onun ayarları, değilken hız
+                        width: parent.width
+                        height: flowPart.picked >= 0 ? tuning.height : speed.height
+                        Behavior on height { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+                        Setting {
+                            id: speed
+                            opacity: flowPart.picked >= 0 ? 0 : 1
+                            visible: opacity > 0
+                            enabled: flowPart.picked < 0
+                            Behavior on opacity { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+                            name: qsTr("Hız")
+                            value: win.lumune.flowSpeed < 0.25 ? qsTr("Çok ağır") : win.lumune.flowSpeed < 0.5 ? qsTr("Ağır") : win.lumune.flowSpeed < 0.7 ? qsTr("Akıcı") : win.lumune.flowSpeed < 0.86 ? qsTr("Hızlı") : qsTr("Çok hızlı")
+                            Line {
+                                property real shown: win.lumune.flowSpeed
+                                Behavior on shown { enabled: !win.dragging; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+                                width: parent.width
+                                value: shown
+                                stepSize: 0.01
+                                Accessible.name: qsTr("Akışın hızı")
+                                onPressedChanged: win.dragging = pressed
+                                onMoved: win.lumune.flowSpeed = value
+                            }
+                        }
+                        Column {
+                            id: tuning
+                            width: parent.width
+                            spacing: 26
+                            opacity: flowPart.picked >= 0 ? 1 : 0
+                            visible: opacity > 0
+                            enabled: flowPart.picked >= 0
+                            Behavior on opacity { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+                            Setting {
+                                name: qsTr("Renk")
+                                value: win.hueName(flowPart.shown.hue, flowPart.shown.sat)
+                                Line {
+                                    property real shown: flowPart.shown.hue
+                                    Behavior on shown { enabled: !win.dragging; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+                                    width: parent.width
+                                    value: shown
+                                    stepSize: 0.005
+                                    tone: flowPart.shown.tone
+                                    Accessible.name: qsTr("Işığın rengi")
+                                    onPressedChanged: win.dragging = pressed
+                                    onMoved: win.lumune.tuneColor(flowPart.picked, value, flowPart.shown.sat)
+                                    stops: Hues {}
+                                }
+                            }
+                            Setting {
+                                name: qsTr("Canlılık")
+                                value: win.satName(flowPart.shown.sat)
+                                Line {
+                                    property real shown: flowPart.shown.sat
+                                    Behavior on shown { enabled: !win.dragging; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+                                    width: parent.width
+                                    value: shown
+                                    stepSize: 0.02
+                                    tone: flowPart.shown.tone
+                                    Accessible.name: qsTr("Işığın canlılığı")
+                                    onPressedChanged: win.dragging = pressed
+                                    onMoved: win.lumune.tuneColor(flowPart.picked, flowPart.shown.hue, value)
+                                    stops: Gradient {
+                                        orientation: Gradient.Horizontal
+                                        GradientStop { position: 0; color: Qt.hsla(0, 0, 0.74, 1) }
+                                        GradientStop { position: 1; color: Qt.hsla(flowPart.shown.hue, 0.6, 0.74, 1) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Setting {
                 name: qsTr("Parlaklık")
                 value: win.percent(win.lumune.bright)
                 Line {
+                    property real shown: win.lumune.bright
+                    Behavior on shown { enabled: !win.dragging; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
                     width: parent.width
                     from: 1
                     to: 100
-                    value: win.lumune.bright
+                    value: shown
                     stepSize: 1
-                    tone: win.lumune.ownLight
+                    tone: win.lumune.kind === 2 ? Theme.light : win.lumune.ownLight
                     Accessible.name: qsTr("Işığın parlaklığı")
+                    onPressedChanged: win.dragging = pressed
                     onMoved: win.lumune.bright = Math.round(value)
                 }
             }
 
             Toggle {
                 visible: win.lumune.canAutostart
+                opacity: flowPart.picked >= 0 ? 0 : 1   // rengin sürgülerine yer açar
+                enabled: opacity === 1
+                Behavior on opacity { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
                 width: parent.width
                 text: qsTr("Windows ile birlikte başlasın")
                 checked: win.lumune.autostart
