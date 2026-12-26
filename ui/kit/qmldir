@@ -1,0 +1,17 @@
+module kit
+singleton Theme 1.0 Theme.qml
+Halo 1.0 Halo.qml
+Tabs 1.0 Tabs.qml
+Line 1.0 Line.qml
+LineRange 1.0 LineRange.qml
+Ring 1.0 Ring.qml
+Toggle 1.0 Toggle.qml
+Label 1.0 Label.qml
+Setting 1.0 Setting.qml
+HaloButton 1.0 HaloButton.qml
+Phase 1.0 Phase.qml
+RingButton 1.0 RingButton.qml
+Choice 1.0 Choice.qml
+Page 1.0 Page.qml
+Stops 1.0 Stops.qml
+Wordmark 1.0 Wordmark.qml

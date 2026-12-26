@@ -1,0 +1,8 @@
+# Bu bilgisayara özel ya da derlemede üretilen dosyalar
+.python/
+.venv/
+build/
+dist/
+__pycache__/
+*.lnk
+baslat.bat
